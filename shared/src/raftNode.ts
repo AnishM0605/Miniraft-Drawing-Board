@@ -179,16 +179,17 @@ export class RaftNode {
     //    The entry immediately before the new batch must already be present
     //    with the correct term.
     if (payload.prevLogIndex >= 0) {
-      const prevEntry = this.log.getAt(payload.prevLogIndex);
+  const prevEntry = this.log.getAt(payload.prevLogIndex);
 
-        if (prevEntry === undefined) {
-          this.logger.warn("Follower behind — allowing recovery", {
-          prevLogIndex: payload.prevLogIndex,
-          localLastIndex: this.log.lastIndex
+  if (prevEntry === undefined) {
+    this.logger.warn("Follower too far behind — resetting log", {
+      prevLogIndex: payload.prevLogIndex,
+      localLastIndex: this.log.lastIndex
     });
 
-    // 🔥 DO NOT return false — just continue
-     }
+    // 🔥 FULL RESET (CRITICAL FIX)
+    this.log.truncateTo(-1);
+  }
 
       // Note: prevLogTerm is not in the current AppendEntriesRequest type
       // (the frozen contract omits it to keep things simple for this project).
@@ -197,28 +198,52 @@ export class RaftNode {
     }
 
     // 5. Append / overwrite new entries.
-    for (const incoming of payload.entries) {
-      if (this.log.hasMatchingEntry(incoming)) {
-        // Already present and identical — idempotent, skip.
-        continue;
-      }
+for (const incoming of payload.entries) {
+  if (this.log.hasMatchingEntry(incoming)) {
+    continue;
+  }
 
-      // Conflict at this index: truncate log up to (but not including) this
-      // index, then append the new entry.
-      if (this.log.getAt(incoming.index) !== undefined) {
-        this.logger.warn("Log conflict detected, truncating", {
-          conflictIndex: incoming.index,
-          localLastIndex: this.log.lastIndex
-        });
-        this.log.truncateTo(incoming.index - 1);
-      }
+  if (this.log.getAt(incoming.index) !== undefined) {
+    this.logger.warn("Log conflict detected, truncating", {
+      conflictIndex: incoming.index,
+      localLastIndex: this.log.lastIndex
+    });
+    this.log.truncateTo(incoming.index - 1);
+  }
 
+  // 🔥 FIX STARTS HERE
+  if (this.log.length === 0) {
+    // Fresh node recovery
+    this.logger.warn("Fresh follower — rebuilding log from leader");
+
+    this.log.append({
+      ...incoming,
+      index: 0
+    });
+  } else {
+    try {
       this.log.append(incoming);
-      this.logger.info("Log entry appended", {
-        index: incoming.index,
-        strokeId: incoming.stroke.id
+    } catch (err) {
+      this.logger.warn("Repairing log gap", {
+        expected: this.log.lastIndex + 1,
+        received: incoming.index
+      });
+
+      this.log.truncateTo(this.log.lastIndex);
+
+      this.log.append({
+        ...incoming,
+        index: this.log.lastIndex + 1
       });
     }
+  }
+  // 🔥 FIX ENDS HERE
+
+  this.logger.info("Log entry appended", {
+    index: this.log.lastIndex,
+    strokeId: incoming.stroke.id
+  });
+}
 
     // 6. Advance commitIndex as follower.
     this.maybeAdvanceCommitIndexAsFollower(payload.leaderCommit);

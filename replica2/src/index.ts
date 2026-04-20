@@ -23,6 +23,38 @@ app.use("/dist", express.static(distPath));
 
 const raftNode = new RaftNode(config);
 raftNode.start();
+setTimeout(async () => {
+  try {
+    const snapshot = raftNode.getSnapshot();
+
+    if (snapshot.state !== "leader" && snapshot.leaderId) {
+      const leaderPort =
+        snapshot.leaderId === "replica1" ? 5001 :
+        snapshot.leaderId === "replica2" ? 5002 : 5003;
+
+      const resp = await fetch(`http://localhost:${leaderPort}/log`);
+      const data = await resp.json();
+
+      console.log("Syncing full log from leader");
+
+      // ✅ rebuild backend log
+      for (const entry of data.entries) {
+        try {
+          raftNode["log"].append(entry);
+        } catch {}
+      }
+
+      // 🔥 ADD THIS (IMPORTANT)
+      broadcast({
+        type: "full-sync",
+        data: data.entries
+      });
+    }
+
+  } catch (err) {
+    console.error("Initial sync failed", err);
+  }
+}, 1000);
 
 const server = http.createServer(app);
 

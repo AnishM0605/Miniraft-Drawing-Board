@@ -92,13 +92,24 @@ function connect() {
         setTimeout(connect, 2000);
     };
 
-    ws.onmessage = (event) => {
-        const message = JSON.parse(event.data);
+ws.onmessage = (event) => {
+    const message = JSON.parse(event.data);
 
-        if (message.type === 'stroke-committed') {
-            stroke(message.data.stroke);
+    if (message.type === 'stroke-committed') {
+        stroke(message.data.stroke);
+    }
+
+    // 🔥 ADD THIS BLOCK
+    if (message.type === 'full-sync') {
+        // clear canvas
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        // redraw all strokes
+        for (const entry of message.data) {
+            stroke(entry.stroke);
         }
-    };
+    }
+};
 }
 
 /* ───────── CLUSTER INFO ───────── */
