@@ -1,4 +1,3 @@
-// We define the StrokeEvent locally to avoid browser import issues with shared/src
 interface StrokeEvent {
     id: string;
     x0: number;
@@ -27,19 +26,21 @@ let lastX = 0;
 let lastY = 0;
 let ws: WebSocket | null = null;
 
-// Resize canvas to fill container
+/* 🔥 IMPORTANT CHANGE — dynamic per replica */
+const BASE_URL = window.location.origin;
+const WS_URL = window.location.origin.replace("http", "ws");
+
+/* ───────── CANVAS ───────── */
 function resize() {
     const parent = canvas.parentElement!;
     canvas.width = parent.clientWidth;
     canvas.height = parent.clientHeight;
-    // Clearing the canvas on resize is a side effect, we should re-draw the log
     syncLog();
 }
-
 window.addEventListener('resize', resize);
 resize();
 
-function stroke(s: StrokeEvent, isLocal = false) {
+function stroke(s: StrokeEvent) {
     if (s.color === 'ERASER') {
         ctx.globalCompositeOperation = 'destination-out';
         ctx.strokeStyle = 'rgba(0,0,0,1)';
@@ -47,6 +48,7 @@ function stroke(s: StrokeEvent, isLocal = false) {
         ctx.globalCompositeOperation = 'source-over';
         ctx.strokeStyle = s.color;
     }
+
     ctx.beginPath();
     ctx.lineWidth = s.width;
     ctx.lineCap = 'round';
@@ -56,26 +58,26 @@ function stroke(s: StrokeEvent, isLocal = false) {
     ctx.stroke();
 }
 
+/* ───────── FETCH LOG FROM CURRENT NODE ───────── */
 async function syncLog() {
     try {
-        const resp = await fetch('/log');
-        if (resp.ok) {
-            const data = await resp.json();
-            // Clear canvas before re-applying log
-            ctx.clearRect(0, 0, canvas.width, canvas.height);
-            data.entries.forEach((entry: any) => {
-                stroke(entry.stroke);
-            });
-            clusterStatusEl.innerText = `Synced (${data.entries.length} strokes)`;
-        }
+        const resp = await fetch(`${BASE_URL}/log`);
+        const data = await resp.json();
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        data.entries.forEach((entry: any) => {
+            stroke(entry.stroke);
+        });
+
+        clusterStatusEl.innerText = `Synced (${data.entries.length})`;
     } catch (err) {
-        console.error('Failed to sync log:', err);
+        console.error("Log sync failed", err);
     }
 }
 
+/* ───────── WEBSOCKET ───────── */
 function connect() {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${protocol}//${window.location.host}`);
+    ws = new WebSocket(WS_URL);
 
     ws.onopen = () => {
         connStatus.innerText = 'Connected';
@@ -92,23 +94,23 @@ function connect() {
 
     ws.onmessage = (event) => {
         const message = JSON.parse(event.data);
+
         if (message.type === 'stroke-committed') {
             stroke(message.data.stroke);
-        } else if (message.type === 'error') {
-            console.error('Gateway error:', message.message);
         }
     };
 }
 
+/* ───────── CLUSTER INFO ───────── */
 async function updateClusterInfo() {
     try {
-        const resp = await fetch('/health');
-        if (resp.ok) {
-            const data = await resp.json();
-            leaderIdEl.innerText = data.leader || 'None';
-            clusterStatusEl.innerText = `Online (${data.replicas.length} nodes)`;
-        }
-    } catch (err) {
+        const resp = await fetch(`${BASE_URL}/status`);
+        const data = await resp.json();
+
+        leaderIdEl.innerText = data.leaderId || 'None';
+        clusterStatusEl.innerText =
+            `Connected to ${BASE_URL} | ${data.state}`;
+    } catch {
         leaderIdEl.innerText = 'Error';
     }
 }
@@ -116,6 +118,7 @@ async function updateClusterInfo() {
 connect();
 setInterval(updateClusterInfo, 5000);
 
+/* ───────── DRAWING ───────── */
 canvas.addEventListener('mousedown', (e) => {
     isDrawing = true;
     [lastX, lastY] = [e.offsetX, e.offsetY];
@@ -138,10 +141,7 @@ canvas.addEventListener('mousemove', (e) => {
         timestamp: Date.now()
     };
 
-    // Draw locally immediately for responsiveness
-    // However, in a RAFT system, we should ideally wait for commitment to avoid "flicker"
-    // but drawing locally first is standard for UX.
-    stroke(s, true);
+    stroke(s);
 
     if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'stroke', data: s }));
@@ -159,13 +159,5 @@ clearBtn.addEventListener('click', () => {
 
 eraserBtn.addEventListener('click', () => {
     isErasing = !isErasing;
-    if (isErasing) {
-        eraserBtn.classList.add('active');
-        eraserBtn.innerText = 'Erase Active';
-    } else {
-        eraserBtn.classList.remove('active');
-        eraserBtn.innerText = 'Use Eraser';
-    }
+    eraserBtn.innerText = isErasing ? 'Erase Active' : 'Use Eraser';
 });
-
-// Sync log

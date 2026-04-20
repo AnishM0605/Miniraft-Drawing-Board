@@ -10,17 +10,30 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.use(express.json());
 
-// Serve static frontend files
+/* ────────────────────────────────────────────────────────────
+   STATIC FILE SERVING
+──────────────────────────────────────────────────────────── */
 const publicPath = path.resolve(__dirname, "../../frontend/public");
 const distPath = path.resolve(__dirname, "../../dist");
+
 app.use(express.static(publicPath));
 app.use("/dist", express.static(distPath));
 
-const REPLICAS = (process.env.REPLICAS ?? "http://replica1:5001,http://replica2:5002,http://replica3:5003").split(",");
+/* ────────────────────────────────────────────────────────────
+   🔥 FIX: LOCAL REPLICA CONFIG (NO DOCKER HOSTNAMES)
+──────────────────────────────────────────────────────────── */
+const REPLICAS: string[] = [
+  "http://localhost:5001",
+  "http://localhost:5002",
+  "http://localhost:5003"
+];
 
 let currentLeaderUrl: string | null = null;
 
-async function discoverLeader() {
+/* ────────────────────────────────────────────────────────────
+   LEADER DISCOVERY
+──────────────────────────────────────────────────────────── */
+async function discoverLeader(): Promise<string | null> {
   for (const url of REPLICAS) {
     try {
       const resp = await fetch(`${url}/status`);
@@ -31,18 +44,26 @@ async function discoverLeader() {
           return url;
         }
       }
-    } catch (err) {
-      // Replica might be down, ignore
+    } catch {
+      // ignore unreachable replica
     }
   }
   return null;
 }
 
 // Initial discovery
-discoverLeader().then(leader => {
-  if (leader) console.log(`[gateway] Initial leader found: ${leader}`);
-});
+(async () => {
+  const leader = await discoverLeader();
+  if (leader) {
+    console.log(`[gateway] Initial leader found: ${leader}`);
+  } else {
+    console.log("[gateway] No leader found at startup");
+  }
+})();
 
+/* ────────────────────────────────────────────────────────────
+   HEALTH + API ROUTES
+──────────────────────────────────────────────────────────── */
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
@@ -62,8 +83,10 @@ app.get("/leader", async (_req, res) => {
 });
 
 app.get("/log", async (_req, res) => {
-  // Try to get log from leader, or any replica
-  const urls = currentLeaderUrl ? [currentLeaderUrl, ...REPLICAS] : REPLICAS;
+  const urls = currentLeaderUrl
+    ? [currentLeaderUrl, ...REPLICAS]
+    : REPLICAS;
+
   for (const url of urls) {
     try {
       const resp = await fetch(`${url}/log`);
@@ -71,11 +94,17 @@ app.get("/log", async (_req, res) => {
         const data = await resp.json();
         return res.json(data);
       }
-    } catch (err) {}
+    } catch {
+      // try next replica
+    }
   }
+
   res.status(503).json({ error: "Could not fetch log from cluster" });
 });
 
+/* ────────────────────────────────────────────────────────────
+   WEBSOCKET SERVER
+──────────────────────────────────────────────────────────── */
 const port = Number(process.env.GATEWAY_PORT ?? 4000);
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
@@ -89,13 +118,18 @@ wss.on("connection", (ws) => {
   ws.on("message", async (data) => {
     try {
       const message = JSON.parse(data.toString());
+
       if (message.type === "stroke") {
         const stroke = message.data as StrokeEvent;
-        
-        // Forward to leader
+
+        // Ensure we have leader
         let leader = currentLeaderUrl || (await discoverLeader());
+
         if (!leader) {
-          ws.send(JSON.stringify({ type: "error", message: "No leader available" }));
+          ws.send(JSON.stringify({
+            type: "error",
+            message: "No leader available"
+          }));
           return;
         }
 
@@ -108,33 +142,44 @@ wss.on("connection", (ws) => {
 
           if (resp.ok) {
             const result = await resp.json();
-            // Broadcast committed stroke to ALL clients (including sender)
-            broadcast({ type: "stroke-committed", data: result.entry });
+
+            broadcast({
+              type: "stroke-committed",
+              data: result.entry
+            });
+
           } else if (resp.status === 403) {
-            // Leader changed
-            console.log("[gateway] 403 from replica, re-discovering leader...");
+            // leader changed → retry
+            console.log("[gateway] Leader changed, rediscovering...");
             currentLeaderUrl = null;
+
             const newLeader = await discoverLeader();
-            if (newLeader) {
-              // Retry once
-              const retryResp = await fetch(`${newLeader}/stroke`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(stroke)
+            if (!newLeader) return;
+
+            const retryResp = await fetch(`${newLeader}/stroke`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(stroke)
+            });
+
+            if (retryResp.ok) {
+              const result = await retryResp.json();
+
+              broadcast({
+                type: "stroke-committed",
+                data: result.entry
               });
-              if (retryResp.ok) {
-                const result = await retryResp.json();
-                broadcast({ type: "stroke-committed", data: result.entry });
-              }
             }
           }
+
         } catch (err) {
-          console.error("[gateway] Error forwarding stroke:", err);
-          currentLeaderUrl = null; // Reset leader cache on error
+          console.error("[gateway] Forward error:", err);
+          currentLeaderUrl = null;
         }
       }
+
     } catch (err) {
-      console.error("[gateway] Error processing message:", err);
+      console.error("[gateway] Message parse error:", err);
     }
   });
 
@@ -144,8 +189,12 @@ wss.on("connection", (ws) => {
   });
 });
 
+/* ────────────────────────────────────────────────────────────
+   BROADCAST
+──────────────────────────────────────────────────────────── */
 function broadcast(message: any) {
   const payload = JSON.stringify(message);
+
   for (const client of clients) {
     if (client.readyState === WebSocket.OPEN) {
       client.send(payload);
@@ -153,6 +202,9 @@ function broadcast(message: any) {
   }
 }
 
+/* ────────────────────────────────────────────────────────────
+   START SERVER
+──────────────────────────────────────────────────────────── */
 server.listen(port, () => {
-  console.log(`[gateway] listening on ${port}`);
+  console.log(`[gateway] listening on http://localhost:${port}`);
 });
